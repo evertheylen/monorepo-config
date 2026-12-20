@@ -7,6 +7,7 @@
       "ESNext.Iterator",
       "ESNext.Promise"
     ],
+    "types": ["node"],
     "module": "nodenext",
     "target": "es2024",
 
