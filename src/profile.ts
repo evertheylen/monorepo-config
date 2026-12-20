@@ -1,5 +1,5 @@
 import type { output, ZodObject } from "zod";
-import { ConfigError, ConfigDefinition, setConfig } from "./basic.js";
+import { ConfigError, type ConfigDefinition, setConfig } from "./basic.js";
 
 export type ProfileLoader = (profile: string) => Promise<object>;
 

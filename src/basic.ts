@@ -44,19 +44,19 @@ function wrapInProxy<T extends object>(data: T, definition: { isLoaded: boolean 
 
 type UnionToIntersection<U> = (U extends any ? (k: U) => void : never) extends (k: infer I) => void ? I : never;
 
-type ToSubDefinitionObject<SubDefinitionArray extends AnyConfigDefinition[]> = (
-  {
-    // first the direct subdefinitions
-    [SubDefinition in SubDefinitionArray[number] as SubDefinition['package']]: (
-      SubDefinition extends { schema: infer SubSchema } ? SubSchema : never
-    )
-  } & {
-    // also the subconfigs of the subconfigs
-    [SubSubPkg in keyof UnionToIntersection<SubDefinitionArray[number]['dependencies']>]: (
-      // @ts-ignore (should be ok)
-      UnionToIntersection<SubDefinitionArray[number]['dependencies']>[SubSubPkg]['schema']
-    )
-});
+type SchemaOf<Definition> = Definition extends { schema: infer Schema extends ZodObject }
+  ? Schema
+  : never;
+
+type DependencyDefinitions<Definitions extends AnyConfigDefinition[]> =
+  UnionToIntersection<Definitions[number]['dependencies']>;
+
+type ToSubDefinitionObject<Definitions extends AnyConfigDefinition[]> = {
+  [Definition in Definitions[number] as Definition['package']]: SchemaOf<Definition>;
+} & {
+  // Include transitive dependencies as well as direct ones.
+  [Package in keyof DependencyDefinitions<Definitions>]: SchemaOf<DependencyDefinitions<Definitions>[Package]>;
+};
 
 type ResultConfigDefinition<
   PackageName extends string,
