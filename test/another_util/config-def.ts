@@ -8,5 +8,4 @@ export const another_util = defineConfig({
     foo2: z.string()
   }),
   dependencies: [ some_util ],
-  profileSuffix: 'ts',
 });
