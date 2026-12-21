@@ -1,15 +1,8 @@
-import type { ZodError, ZodObject, input, output } from "zod";
+import type { ZodObject, input, output } from "zod";
+import { ConfigError, ZodConfigError } from "./errors.js";
+import { checkOverrideKeys, overridesFor } from "./overrides.js";
 
-export class ConfigError extends Error { }
-
-export class ZodConfigError extends ConfigError {
-  constructor(
-    public packageName: string,
-    public zodError: ZodError,
-  ) {
-    super();
-  }
-}
+export { ConfigError, ZodConfigError };
 
 export type ConfigDefinition<
   PackageName extends string,
@@ -37,7 +30,7 @@ function wrapInProxy<T extends object>(data: T, definition: { isLoaded: boolean 
       if (!definition.isLoaded) {
         throw new Error("Tried to access config but it is not set yet. Did you forget to set or load the config?");
       }
-      return (target as any)[prop];
+      return Reflect.get(target, prop, receiver);
     }
   }) as T;
 }
@@ -75,14 +68,8 @@ export function defineConfig<
   dependencies: SubDefinitionArray,
 } & Extra): ResultConfigDefinition<PackageName, ConfigSchema, SubDefinitionArray> & Omit<Extra, keyof AnyConfigDefinition> {
 
-  let _resolve!: (value: void) => void;
-  let _reject!: (error: Error) => void;
-  const loaded = new Promise<void>((resolve, reject) => {
-    _resolve = resolve;
-    _reject = reject;
-  })
-
-  const subDefinitionRegistry = {} as any;
+  const { promise: loaded, resolve: _resolve, reject: _reject } = Promise.withResolvers<void>();
+  const subDefinitionRegistry: Record<string, AnyConfigDefinition> = Object.create(null);
 
   const registerConfig = (definition: AnyConfigDefinition) => {
     const subPkg = definition.package;
@@ -137,36 +124,20 @@ export type MergeConfigTypes<ConfigDefs extends AnyConfigDefinition[], OptionalC
   & { [key in keyof ToSubDefinitionObject<OptionalConfigDefs>]?: input<ToSubDefinitionObject<OptionalConfigDefs>[key]> }
 );
 
-function setSingleConfig(definition: AnyConfigDefinition, allData: any, allowOverride: boolean) {
-  if (!(definition.package in allData)) {
-    throw new Error(`Expected config for package "${definition.package}"`);
+function parseConfig(definition: AnyConfigDefinition, input: unknown, patch?: Record<string, unknown>) {
+  let parsed;
+  try {
+    parsed = definition.schema.safeParse(input);
+  } catch (error) {
+    if (!patch) throw error;
+    throw new ConfigError(`Invalid configuration at ${definition.package}`);
+  }
+  if (!parsed.success) throw new ZodConfigError(definition.package, parsed.error);
+  if (patch && Object.hasOwn(patch, definition.package)) {
+    checkOverrideKeys(patch[definition.package], definition.package, parsed.data, definition.schema);
   }
 
-  // allow setting the same config twice
-  if (definition.isLoaded && definition.input === allData[definition.package]) {
-    return;
-  }
-
-  if (definition.isLoaded) {
-    if (allowOverride) {
-      console.warn(`WARNING: Overriding config for "${definition.package}"!`);
-    } else {
-      throw new ConfigError(`Can't override config "${definition.package}" as it is already set`);
-    }
-  }
-
-  definition.input = allData[definition.package];
-  // Note that definition._reject would go nowhere
-  let subData = definition.schema.safeParse(allData[definition.package]);
-  if (subData.success) {
-    Object.assign(definition.output, subData.data);
-    if (!definition.isLoaded) {
-      definition.isLoaded = true;
-      definition._resolve();
-    }
-  } else {
-    throw new ZodConfigError(definition.package, subData.error);
-  }
+  return parsed.data;
 }
 
 export function setConfig<
@@ -178,11 +149,31 @@ export function setConfig<
   inputData: ConfigInput<PackageName, ConfigSchema, SubSchemas>,
   opts?: { forceOverride: boolean }
 ) {
-  const override = opts?.forceOverride ?? false;
-  setSingleConfig(definition, inputData, override);
+  const patch = overridesFor(inputData);
+  const contracts: AnyConfigDefinition[] = [definition, ...Object.values(definition.dependencies)];
+  const pending = [];
+  for (const contract of contracts) {
+    const name = contract.package;
+    if (!Object.hasOwn(inputData, name)) throw new ConfigError(`Expected config for package "${name}"`);
+    const input = inputData[name];
+    if (contract.isLoaded && contract.input[name] === input) continue;
+    if (contract.isLoaded && !opts?.forceOverride) {
+      throw new ConfigError(`Can't override config "${name}" as it is already set`);
+    }
+    pending.push({ contract, input, output: parseConfig(contract, input, patch) });
+  }
 
-  for (const subDefinition of Object.values(definition.dependencies)) {
-    setSingleConfig(subDefinition, inputData, override);
+  // Publish only after every contract has passed validation.
+  for (const { contract, input, output } of pending) {
+    if (contract.isLoaded) console.warn(`WARNING: Overriding config for "${contract.package}"!`);
+    // Match typeof contract.input without exposing unrelated packages' secrets.
+    contract.input = { [contract.package]: input };
+    for (const name of Object.keys(contract.dependencies)) contract.input[name] = inputData[name];
+    Object.assign(contract.output, output);
+    if (!contract.isLoaded) {
+      contract.isLoaded = true;
+      contract._resolve();
+    }
   }
 }
 

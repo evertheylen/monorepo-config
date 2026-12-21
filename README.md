@@ -1,6 +1,6 @@
 # monorepo-config
 
-Javascript package to help with managing configs, primarily for monorepos. Uses zod to validate.
+JavaScript package to help with managing configs, primarily for monorepos. Requires Node.js 22.21+ and Zod 4 for validation.
 
 ## Basic usage
 
@@ -10,14 +10,15 @@ First create a `config-def.ts` file:
 
 ```ts
 import { defineConfig } from "monorepo-config";
+import { z } from "zod";
 import { otherConfigDef } from "some-dependency"; // optional
 
-export const configDef = makeConfig({
+export const configDef = defineConfig({
   package: 'your-package',
   schema: z.object({
     foobar: z.string(),
   }),
-  depedencies: [ otherConfigDef ]
+  dependencies: [ otherConfigDef ]
 });
 ```
 
@@ -35,39 +36,55 @@ Actually setting the config happens in yet another place. Using `setConfig(confi
 
 ## Profile-based usage
 
-**Still being worked on! Typescript imports may lead to dependency cycles, which breaks some tools.**
+**Still being worked on!** TypeScript imports may lead to dependency cycles, which breaks some tools. Import types from `config-def.ts` in your profiles, not the `config.ts` that loads them.
 
-This allows you to replace the mess of untyped, unchecked env vars across packages with something more manageable (inspired by [Django](https://docs.djangoproject.com/en/6.0/topics/settings/)). You can load the chosen configuration based on a single environment variable like so:
+This allows you to replace the mess of untyped, unchecked env vars across packages with something more manageable (inspired by [Django](https://docs.djangoproject.com/en/6.0/topics/settings/)). You can select a profile with a single environment variable and declare any secrets separately:
 
 ```ts
-import { loadConfigProfile } from "monorepo-config";
-import { configDef } from "./config-def.ts";
+// env-vars.ts
+import { defineEnvironment } from "monorepo-config/env-vars.js";
+import { z } from "zod";
 
-export const loader = loadProfileByEnvVar('FOOBAR_CONFIG', (profile) => import(`./${profile}.js`).then(x => x.default))
+export const secrets = defineEnvironment({ API_KEY: z.string().min(1) });
+```
+
+```ts
+// config.ts
+import { loadConfigProfile, loadProfile } from "monorepo-config/profile.js";
+import { configDef } from "./config-def.ts";
+import { secrets } from "./env-vars.ts";
+
+export const loader = loadProfile({
+  profileEnvVar: "FOOBAR_CONFIG",
+  envFileDirectory: import.meta.dirname,
+  env: [secrets],
+  importProfile: name => import(`./${name}.ts`).then(m => m.default),
+});
 
 export const FOOBAR_CONFIG = await loadConfigProfile(configDef, loader);
 ```
 
-Profiles are just typescript files like this:
+Profiles are just TypeScript files like this:
 
 ```ts
-import type { MergeConfigTypes } from "monorepo-config";
+// production.ts
 import type { configDef } from "./config-def.ts";
-import type { otherConfigDef } from "other-package/config-def.ts";
-
-type Config = MergeConfigTypes<[
-  typeof configDef, typeof otherConfig, ...
-]>;
+import { secrets } from "./env-vars.ts";
 
 export default {
-  'your-package': {
-    foobar: 'quuz'
-  },
-  'other-config': { ... }
-} satisfies Config;
+  'your-package': { foobar: 'quuz' },
+  'some-dependency': { apiKey: secrets.API_KEY, port: 8080 },
+} satisfies typeof configDef.input;
 ```
 
-You can split up the above as you wish. You can choose, like the example, to use the same name for the configuration object as the environment variable. The idea is to use the same environment variable for all packages in your monorepo (this mirrors `DJANGO_SETTINGS_MODULE`).
+Set `API_KEY` in the shell or in an untracked `production.env` beside `production.ts`. Shell values take precedence. To change the port without editing the profile:
+
+```sh
+export FOOBAR_CONFIG=production
+export FOOBAR_CONFIG_OVERRIDES='{"some-dependency":{"port":8081}}'
+```
+
+You can split up the above as you wish. Each package can have its own loader. The idea is to use the same environment variable for all packages in your monorepo (this mirrors `DJANGO_SETTINGS_MODULE`). For a profile covering several independent configs, use `MergeConfigTypes<[typeof configDef, typeof otherConfigDef]>` from `monorepo-config`.
 
 
 ## Which to use?
@@ -85,4 +102,3 @@ Your package manager may have included two different copies of the same code. Ru
 ## TODO
 
 - [ ] Vite plugin
-
