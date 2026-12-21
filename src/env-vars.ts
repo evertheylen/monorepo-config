@@ -1,62 +1,57 @@
 import type { output, ZodType } from "zod";
 import { ConfigError } from "./errors.js";
 
-type Source = Readonly<Record<string, string | undefined>>;
+type Source = Record<string, string | undefined>;
 type Schemas = Record<string, ZodType>;
-type Values = Map<string, { raw: string, parsed: unknown }>;
-type Declaration = { schemas: Schemas, values?: Values };
 
-const declaration = Symbol("environment");
+declare const environment: unique symbol;
 export interface Environment {
-  readonly [declaration]: Declaration;
+  readonly [environment]: true;
 }
 
-/** Declare inputs without reading process.env. Only supplied inputs are parsed. */
+// Once initialized, only the original inputs are needed to check other loaders.
+const declarations = new WeakMap<Environment, { schemas: Schemas } | { raw: Source }>();
+
+/** Declare inputs without reading process.env. Missing values stay undefined. */
 export function defineEnvironment<T extends Schemas>(schemas: T) {
-  const state: Declaration = { schemas };
-
-  function lookup(key: string) {
-    if (!state.values) throw new ConfigError(`Environment variable ${key} accessed before profile initialization`);
-    return state.values.get(key);
-  }
-
-  // Keep the target empty so logging or spreading a declaration cannot expose secrets.
-  return new Proxy(Object.freeze({}), {
-    has(_, key) {
-      return typeof key === 'string' && Object.hasOwn(schemas, key) && lookup(key) !== undefined;
-    },
-    get(_, key) {
-      if (key === declaration) return state;
-      if (typeof key !== 'string' || !Object.hasOwn(schemas, key)) return undefined;
-      const entry = lookup(key);
-      if (!entry) throw new ConfigError(`Missing environment variable ${key}`);
-      return entry.parsed;
-    },
-  }) as Environment & { readonly [K in keyof T]: output<T[K]> };
+  const env: Environment & { readonly [K in keyof T]: output<T[K]> | undefined } = Object.create(null);
+  declarations.set(env, { schemas });
+  return env;
 }
 
 /** @internal Validate all declarations before publishing any of them to profiles. */
-export function initializeEnvironment(inputs: readonly Environment[], source: Source) {
-  const pending = new Map<Declaration, Values>();
-  for (const input of inputs) {
-    const state = input[declaration];
-    if (pending.has(state)) continue;
-    const values: Values = new Map();
-    for (const [key, schema] of Object.entries(state.schemas)) {
-      const raw = Object.hasOwn(source, key) ? source[key] : undefined;
-      // A second package may use the same declaration, but cannot change its inputs.
-      if (state.values) {
-        if (state.values.get(key)?.raw !== raw) throw new ConfigError(`Conflicting environment variable ${key}`);
-        continue;
+export function initializeEnvironment(inputs: readonly Environment[], source: Readonly<Source>) {
+  const read = (key: string) => Object.hasOwn(source, key) ? source[key] : undefined;
+  const pending = [];
+  for (const env of new Set(inputs)) {
+    const state = declarations.get(env);
+    if (!state) throw new ConfigError('Expected an environment created by defineEnvironment()');
+
+    if ('raw' in state) {
+      for (const [key, previous] of Object.entries(state.raw)) {
+        if (read(key) !== previous) throw new ConfigError(`Conflicting environment variable ${key}`);
       }
-      if (raw === undefined) continue;
+      continue;
+    }
+
+    const raw: Source = Object.create(null);
+    const parsed: Record<string, unknown> = Object.create(null);
+    for (const [key, schema] of Object.entries(state.schemas)) {
+      const value = read(key);
+      raw[key] = value;
+      if (value === undefined) continue;
       try {
-        values.set(key, { raw, parsed: schema.parse(raw) });
+        parsed[key] = schema.parse(value);
       } catch {
         throw new ConfigError(`Invalid environment variable ${key}`);
       }
     }
-    if (!state.values) pending.set(state, values);
+    pending.push({ env, raw, parsed });
   }
-  for (const [state, values] of pending) state.values = values;
+
+  for (const { env, raw, parsed } of pending) {
+    Object.assign(env, parsed);
+    Object.freeze(env);
+    declarations.set(env, { raw });
+  }
 }

@@ -64,6 +64,8 @@ export const loader = loadProfile({
 export const FOOBAR_CONFIG = await loadConfigProfile(configDef, loader);
 ```
 
+Read secrets in the profile, not in `env-vars.ts`. Missing values are `undefined`, so you only need secrets required by the packages you load. Supplied values must always pass their schemas.
+
 Profiles are just TypeScript files like this:
 
 ```ts

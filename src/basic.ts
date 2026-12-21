@@ -13,7 +13,7 @@ export type ConfigDefinition<
   schema: ConfigSchema,
   dependencies: {[packageName in keyof SubSchemas & string]: ConfigDefinition<packageName, SubSchemas[packageName], any>},
   // will be set later
-  input: ConfigInput<PackageName, ConfigSchema, SubSchemas>,
+  input: ProfileInput<ConfigInput<PackageName, ConfigSchema, SubSchemas>>,
   output: output<ConfigSchema>,  // wrapped in proxy
   // status:
   isLoaded: boolean,
@@ -23,6 +23,11 @@ export type ConfigDefinition<
 }
 
 export type AnyConfigDefinition = ConfigDefinition<string, ZodObject, any>;
+
+// Dependencies are already flattened when their contracts are defined.
+function withDependencies(contract: AnyConfigDefinition): AnyConfigDefinition[] {
+  return [contract, ...Object.values(contract.dependencies)];
+}
 
 function wrapInProxy<T extends object>(data: T, definition: { isLoaded: boolean }) {
   return new Proxy(data, {
@@ -69,34 +74,23 @@ export function defineConfig<
 } & Extra): ResultConfigDefinition<PackageName, ConfigSchema, SubDefinitionArray> & Omit<Extra, keyof AnyConfigDefinition> {
 
   const { promise: loaded, resolve: _resolve, reject: _reject } = Promise.withResolvers<void>();
-  const subDefinitionRegistry: Record<string, AnyConfigDefinition> = Object.create(null);
-
-  const registerConfig = (definition: AnyConfigDefinition) => {
-    const subPkg = definition.package;
-    const prevRegisteredDefinition = subDefinitionRegistry[subPkg];
-    if (prevRegisteredDefinition === undefined) {
-      subDefinitionRegistry[subPkg] = definition;
-    } else if (prevRegisteredDefinition !== definition) {
-      throw new ConfigError(`Package name '${subPkg}' is used for two different config definitions`);
+  const dependencies: Record<string, AnyConfigDefinition> = Object.create(null);
+  for (const dependency of args.dependencies) {
+    for (const contract of withDependencies(dependency)) {
+      const name = contract.package;
+      if (dependencies[name] && dependencies[name] !== contract) {
+        throw new ConfigError(`Package name '${name}' is used for two different config definitions`);
+      }
+      dependencies[name] = contract;
     }
   }
 
-  for (const subConfig of args.dependencies) {
-    registerConfig(subConfig);
-    for (const subSubDefinition of Object.values(subConfig.dependencies)) {
-      registerConfig(subSubDefinition);
-    }
-  }
-
+  type Definition = ResultConfigDefinition<PackageName, ConfigSchema, SubDefinitionArray>;
   const definition = {
     ...args,
-    package: args.package,
-    schema: args.schema,
-    dependencies: subDefinitionRegistry as any,
-    // will be set later
-    input: {} as any,
-    output: {} as any,
-    // promise-related:
+    dependencies: dependencies as Definition['dependencies'],
+    input: {} as Definition['input'],
+    output: {} as Definition['output'],
     isLoaded: false,
     loaded,
     _resolve,
@@ -118,11 +112,21 @@ type ConfigInput<
   & { [subPackageName in keyof SubSchemas]: input<SubSchemas[subPackageName]> }
 );
 
-// helper type for unified profiles
-export type MergeConfigTypes<ConfigDefs extends AnyConfigDefinition[], OptionalConfigDefs extends AnyConfigDefinition[] = []> = (
-  { [key in keyof ToSubDefinitionObject<ConfigDefs>]: input<ToSubDefinitionObject<ConfigDefs>[key]> }
-  & { [key in keyof ToSubDefinitionObject<OptionalConfigDefs>]?: input<ToSubDefinitionObject<OptionalConfigDefs>[key]> }
-);
+// A profile can pass through missing env values without omitting required keys or packages.
+// Direct setConfig calls still use the schema's strict input type.
+type ProfileFields<T> = T extends Record<string, unknown> | readonly unknown[]
+  ? { [K in keyof T]: ProfileFields<T[K]> | undefined }
+  : T;
+
+type ProfileInput<Sections> = { [P in keyof Sections]: ProfileFields<Sections[P]> };
+
+// Each contract's input already includes its transitive dependencies.
+type CombinedInputs<Defs extends AnyConfigDefinition[]> = UnionToIntersection<Defs[number]['input']>;
+
+export type MergeConfigTypes<
+  ConfigDefs extends AnyConfigDefinition[],
+  OptionalConfigDefs extends AnyConfigDefinition[] = [],
+> = CombinedInputs<ConfigDefs> & Partial<CombinedInputs<OptionalConfigDefs>>;
 
 function parseConfig(definition: AnyConfigDefinition, input: unknown, patch?: Record<string, unknown>) {
   let parsed;
@@ -150,9 +154,8 @@ export function setConfig<
   opts?: { forceOverride: boolean }
 ) {
   const patch = overridesFor(inputData);
-  const contracts: AnyConfigDefinition[] = [definition, ...Object.values(definition.dependencies)];
   const pending = [];
-  for (const contract of contracts) {
+  for (const contract of withDependencies(definition)) {
     const name = contract.package;
     if (!Object.hasOwn(inputData, name)) throw new ConfigError(`Expected config for package "${name}"`);
     const input = inputData[name];

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import { inspect } from 'node:util';
 import { z } from 'zod';
-import { defineConfig, getConfig } from 'monorepo-config';
+import { defineConfig, getConfig, type MergeConfigTypes } from 'monorepo-config';
 import { defineEnvironment } from 'monorepo-config/env-vars.js';
 import { loadConfigProfile, loadProfile } from 'monorepo-config/profile.js';
 import { secrets } from './profiles/env-vars.ts';
@@ -38,7 +38,8 @@ test('loads proxy.env before a static base import; shell values win, even when e
       return (await import(`./profiles/${profile}.ts`)).default;
     },
   });
-  assert.throws(() => secrets.API_KEY, /API_KEY/);
+  assert.equal(secrets.API_KEY, undefined);
+  assert.deepEqual(Object.keys(secrets), []);
   Object.assign(process.env, {
     TEST_CONFIG: 'proxy', API_KEY: 'shell', PASSWORD: '',
     TEST_CONFIG_OVERRIDES: '{"api":{"port":8082}}',
@@ -59,7 +60,54 @@ test('loads proxy.env before a static base import; shell values win, even when e
   assert.equal(process.env.PRIVATE_KEY, undefined);
   assert.equal('PASSWORD' in secrets, true);
   assert.equal('UNUSED' in secrets, false);
-  assert.throws(() => secrets.UNUSED, /UNUSED/);
+  assert.equal(secrets.UNUSED, undefined);
+});
+
+test('a shared profile only requires secrets for the packages being loaded', async () => {
+  const env = defineEnvironment({
+    API_KEY: z.string().trim(),
+    WORKER_KEY: z.string().default('not used'),
+  });
+  const api = defineConfig({
+    package: 'api', dependencies: [],
+    schema: z.object({ key: z.string() }),
+  });
+  const worker = defineConfig({
+    package: 'worker', dependencies: [],
+    schema: z.object({ auth: z.object({ key: z.string() }) }),
+  });
+  process.env.API_KEY = '  supplied  ';
+  const loader = loadProfile({
+    ...options,
+    env: [env],
+    importProfile: async () => ({
+      api: { key: env.API_KEY },
+      worker: { auth: { key: env.WORKER_KEY } },
+    } satisfies MergeConfigTypes<[typeof api, typeof worker]>),
+  });
+
+  assert.equal((await loadConfigProfile(api, loader)).key, 'supplied');
+  assert.equal(worker.isLoaded, false);
+  assert.equal(env.WORKER_KEY, undefined);
+  assert.deepEqual({ ...env }, { API_KEY: 'supplied' });
+  assert.equal(JSON.stringify(env), '{"API_KEY":"supplied"}');
+  assert.ok(Object.isFrozen(env));
+  await assert.rejects(loadConfigProfile(worker, loader), /worker\.auth\.key/);
+});
+
+test('overrides and contract defaults can supply missing profile values', async () => {
+  const env = defineEnvironment({ KEY: z.string(), PORT: z.coerce.number() });
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ key: z.string(), port: z.number().default(8080) }),
+  });
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"key":"overridden"}}';
+  const loader = loadProfile({
+    ...options,
+    env: [env],
+    importProfile: async () => ({ app: { key: env.KEY, port: env.PORT } } satisfies typeof app.input),
+  });
+  assert.deepEqual(await loadConfigProfile(app, loader), { key: 'overridden', port: 8080 });
 });
 
 test('.env supplies typed inputs but cannot select a profile or set overrides', async () => {
@@ -93,7 +141,8 @@ test('an invalid .env input fails before import, without publishing other declar
   const failed = loader();
   await assert.rejects(failed, safeError(/SECRET/));
   assert.strictEqual(loader(), failed);
-  assert.throws(() => first.VALID, /before profile initialization/);
+  assert.equal(first.VALID, undefined);
+  assert.equal('VALID' in first, false);
 });
 
 test('an invalid shell value cannot fall back to a valid .env value', async () => {
@@ -163,12 +212,18 @@ test('package-local loaders reuse shared sections and validate after an immutabl
 
 test('shared declarations validate once and reject inconsistent inputs from another loader', async () => {
   let parses = 0;
-  const env = defineEnvironment({ KEY: z.string().transform(value => { parses++; return value.length; }) });
+  const env = defineEnvironment({
+    KEY: z.string().transform(value => { parses++; return value.length; }),
+    EXTRA: z.string(),
+  });
   const load = () => loadProfile({ ...options, env: [env], importProfile: async () => base })();
   process.env.KEY = 'first';
   const [a, b] = await Promise.all([load(), load()]);
   assert.strictEqual(a, b);
   assert.equal(parses, 1);
+  process.env.EXTRA = 'sensitive-value';
+  await assert.rejects(load(), safeError(/EXTRA/));
+  delete process.env.EXTRA;
   process.env.KEY = 'sensitive-value';
   await assert.rejects(load(), safeError(/KEY/));
   assert.equal(env.KEY, 5);
