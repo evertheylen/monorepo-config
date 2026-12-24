@@ -1,15 +1,17 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import { inspect } from 'node:util';
 import { z } from 'zod';
-import { defineConfig, getConfig, type MergeConfigTypes } from 'monorepo-config';
+import { defineConfig, exportProfile, getConfig, type MergeConfigTypes } from 'monorepo-config';
 import { defineEnvironment } from 'monorepo-config/env-vars.js';
 import { loadConfigProfile, loadProfile } from 'monorepo-config/profile.js';
 import { secrets } from './profiles/env-vars.ts';
+import { api, client, logger as transferLogger, worker } from './profiles/transfer.ts';
 
 const original = process.env;
 const dir = mkdtempSync(join(tmpdir(), 'profiles-'));
@@ -18,6 +20,10 @@ beforeEach(() => { process.env = { TEST_CONFIG: 'local' }; });
 afterEach(() => { process.env = original; });
 const options = { profileEnvVar: 'TEST_CONFIG' };
 const withEnvFile = { ...options, envFileDirectory: dir };
+
+function emptyLoader() {
+  return loadProfile({ ...options, importProfile: async () => assert.fail('unexpected import') });
+}
 
 function safeError(path: RegExp) {
   return (error: Error) => {
@@ -169,6 +175,66 @@ test('reject missing or unsafe selectors, malformed .env files, and non-ENOENT r
   }
 });
 
+test('@empty requires overrides and skips env files, declarations, and imports', async () => {
+  mkdirSync(join(dir, '@empty.env'));
+  const env = defineEnvironment({ KEY: z.string().min(1) });
+  Object.assign(process.env, { TEST_CONFIG: '@empty', KEY: '' });
+  const load = () => loadProfile({
+    ...withEnvFile, env: [env], importProfile: async () => assert.fail('unexpected import'),
+  });
+  for (const raw of [undefined, '', 'null', '[]', '{"sensitive-value"', '{"app":{"constructor":{}}}']) {
+    if (raw === undefined) delete process.env.TEST_CONFIG_OVERRIDES;
+    else process.env.TEST_CONFIG_OVERRIDES = raw;
+    const loader = load();
+    const failed = loader();
+    await assert.rejects(failed, safeError(/TEST_CONFIG_OVERRIDES/));
+    assert.strictEqual(loader(), failed);
+  }
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"port":8080}}';
+  const loader = load();
+  const pending = loader();
+  assert.deepEqual(await load()(), await pending);
+  process.env.TEST_CONFIG_OVERRIDES = '{}';
+  assert.strictEqual(loader(), pending);
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ port: z.number(), enabled: z.boolean().default(true) }),
+  });
+  assert.deepEqual(await loadConfigProfile(app, loader), { port: 8080, enabled: true });
+  assert.equal(Object.isFrozen(env), false);
+  assert.deepEqual(await load()(), {});
+});
+
+test('@empty reuses equivalent loaded sections without retaining a global profile', async () => {
+  const { app, logger } = contracts();
+  process.env.TEST_CONFIG = '@empty';
+  process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(base);
+  await loadConfigProfile(logger, emptyLoader());
+
+  process.env.TEST_CONFIG_OVERRIDES = '{"unrelated":{}}';
+  await emptyLoader()();
+  process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(base);
+  await loadConfigProfile(app, emptyLoader());
+  assert.strictEqual(app.input['@org/logger'], logger.input['@org/logger']);
+
+  process.env.TEST_CONFIG_OVERRIDES = '{"@org/logger":{"level":"info"}}';
+  await assert.rejects(loadConfigProfile(logger, emptyLoader()), /already set/);
+});
+
+test('@empty still validates override keys and requires every dependency', async () => {
+  const { app, logger } = contracts();
+  process.env.TEST_CONFIG = '@empty';
+  for (const [raw, path] of [
+    ['{"app":{"targets":[],"title":null}}', /Expected config for package "@org\/logger"/],
+    ['{"app":{"targets":[{"id":1,"typo":"sensitive-value"}],"title":null}}', /app\.targets\.0\.typo/],
+  ] as const) {
+    process.env.TEST_CONFIG_OVERRIDES = raw;
+    await assert.rejects(loadConfigProfile(app, emptyLoader()), safeError(path));
+    assert.equal(app.isLoaded, false);
+    assert.equal(logger.isLoaded, false);
+  }
+});
+
 function contracts() {
   const logger = defineConfig({
     package: '@org/logger', dependencies: [],
@@ -239,6 +305,44 @@ test('validate override keys against inputs even when the schema transforms the 
   assert.equal((await loadConfigProfile(app, loader)).server, 8083);
 });
 
+test('uses the selected union input rather than its transformed output to check overrides', async () => {
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ endpoint: z.union([
+      z.object({ host: z.string(), port: z.number() }).transform(({ port }) => port),
+      z.object({ host: z.string(), port: z.number(), mode: z.literal('auto') }),
+    ]) }),
+  });
+  const load = () => loadProfile({
+    ...options, importProfile: async () => ({ app: { endpoint: { host: 'local', port: 80 } } }),
+  });
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"endpoint":{"port":8080}}}';
+  const exported = await exportProfile([app], load());
+  assert.deepEqual(exported, { app: { endpoint: { host: 'local', port: 8080 } } });
+
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"endpoint":{"mode":"auto"}}}';
+  // The first branch still wins, even though a later branch declares 'mode'.
+  await assert.rejects(loadConfigProfile(app, load()), /Unknown override at app\.endpoint\.mode/);
+  process.env.TEST_CONFIG = '@empty';
+  process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(exported);
+  assert.deepEqual(await loadConfigProfile(app, load()), { endpoint: 8080 });
+});
+
+test('honors union discriminators without rerunning the selected transform', async () => {
+  let transforms = 0;
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ endpoint: z.discriminatedUnion('type', [
+      z.object({ type: z.literal('direct'), port: z.number() }).transform(({ port }) => { transforms++; return port; }),
+      z.object({ type: z.literal('auto') }),
+    ]) }),
+  });
+  process.env.TEST_CONFIG = '@empty';
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"endpoint":{"type":"direct","port":8080}}}';
+  assert.equal((await loadConfigProfile(app, emptyLoader())).endpoint, 8080);
+  assert.equal(transforms, 1);
+});
+
 test('only contracts being loaded are checked, without exposing custom validation messages', async () => {
   const { logger } = contracts();
   const app = defineConfig({
@@ -249,6 +353,122 @@ test('only contracts being loaded are checked, without exposing custom validatio
   const loader = loadProfile({ ...options, importProfile: async () => base });
   assert.equal((await loadConfigProfile(logger, loader)).level, 'debug');
   await assert.rejects(loadConfigProfile(app, loader), safeError(/app\.title/));
+});
+
+test('exports typed schema inputs and dependencies that load in a fresh process', async () => {
+  const env = defineEnvironment({ TRANSFER_KEY: z.string() });
+  writeFileSync(join(dir, 'transfer.env'), 'TRANSFER_KEY=from-file');
+  Object.assign(process.env, {
+    TEST_CONFIG: 'transfer', TEST_CONFIG_OVERRIDES: '{"@example/api":{"server":{"port":"8080"}}}',
+  });
+  const loader = loadProfile({
+    ...withEnvFile, env: [env],
+    importProfile: async () => ({
+      '@example/api': { server: { port: '80' }, key: env.TRANSFER_KEY },
+      '@example/client': { url: undefined },
+      '@example/logger': { level: undefined },
+      '@example/worker': {},
+      unrelated: { notSerializable: 1n },
+    }),
+  });
+  const exported = await exportProfile([api, worker], loader);
+  const port: string = exported['@example/api'].server.port;
+  const level: string | undefined = exported['@example/logger'].level;
+  assert.equal(port, '8080');
+  assert.equal(level, undefined);
+  // @ts-expect-error The export type does not include unrelated package sections.
+  assert.equal(exported.unrelated, undefined);
+  assert.deepEqual(exported, {
+    '@example/api': { server: { port: '8080' }, key: 'from-file' },
+    '@example/client': {}, '@example/logger': {}, '@example/worker': {},
+  });
+  for (const definition of [api, worker, client, transferLogger]) {
+    assert.equal(definition.isLoaded, false);
+    assert.deepEqual(definition.input, {});
+  }
+
+  const direct = await Promise.all([
+    loadConfigProfile(api, loader), loadConfigProfile(worker, loader),
+    loadConfigProfile(client, loader), loadConfigProfile(transferLogger, loader),
+  ]);
+  const child = spawnSync(process.execPath, [join(import.meta.dirname, 'profiles/receive.ts')], {
+    encoding: 'utf8',
+    env: { TEST_CONFIG: '@empty', TEST_CONFIG_OVERRIDES: JSON.stringify(exported) },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), JSON.parse(JSON.stringify(direct)));
+  assert.deepEqual(direct, [{ server: 8080, key: 'from-file' }, { concurrency: 4 }, { url: undefined }, { level: 'info' }]);
+});
+
+test('export rejects conflicting contracts for one package before resolving the profile', async () => {
+  const { app: first } = contracts();
+  const { app: second } = contracts();
+  await assert.rejects(exportProfile([first, second], async () => assert.fail('unexpected load')),
+    /Package name 'app' is used for two different config definitions/);
+});
+
+test('export validates included dependencies and the supplied overrides, without setting config', async () => {
+  const { app, logger } = contracts();
+  await assert.rejects(exportProfile([app], async () => ({ app: base.app })), /Expected config for package "@org\/logger"/);
+  await assert.rejects(exportProfile([app], async () => ({ ...base, '@org/logger': { level: 8 } })), /Invalid configuration at @org\/logger/);
+  process.env.TEST_CONFIG_OVERRIDES = '{"app":{"server":{"sensitive-value":true}}}';
+  const loader = loadProfile({ ...options, importProfile: async () => base });
+  await assert.rejects(exportProfile([app], loader), safeError(/^Invalid configuration at app$/));
+  await assert.rejects(exportProfile([app], async () => { throw new Error('sensitive-value'); }), safeError(/resolve profile/));
+  assert.equal(app.isLoaded, false);
+  assert.equal(logger.isLoaded, false);
+});
+
+test('export keeps safe profile loader diagnostics', async () => {
+  const { app } = contracts();
+  const load = () => loadProfile({ ...options, importProfile: async () => base });
+  delete process.env.TEST_CONFIG;
+  await assert.rejects(exportProfile([app], load()), /^Error: Expected a profile name in TEST_CONFIG$/);
+  process.env.TEST_CONFIG = '@empty';
+  process.env.TEST_CONFIG_OVERRIDES = '{"sensitive-value"';
+  await assert.rejects(exportProfile([app], load()), safeError(/^Invalid JSON in TEST_CONFIG_OVERRIDES$/));
+  process.env.TEST_CONFIG = 'local';
+  process.env.TEST_CONFIG_OVERRIDES = '{"sensitive-value":{}}';
+  await assert.rejects(exportProfile([app], load()), safeError(/^Unknown package in TEST_CONFIG_OVERRIDES$/));
+});
+
+test('export redacts input values embedded in custom validation paths', async () => {
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ key: z.string() }).superRefine(({ key }, ctx) => {
+      ctx.addIssue({ code: 'custom', path: [key], message: 'Invalid key' });
+    }),
+  });
+  await assert.rejects(exportProfile([app], async () => ({ app: { key: 'sensitive-value' } })),
+    safeError(/^Invalid configuration at app$/));
+});
+
+test('export rejects lossy JSON inputs without exposing their values', async () => {
+  const app = defineConfig({ package: 'app', dependencies: [], schema: z.object({ value: z.unknown() }) });
+  const cycle: Record<string, unknown> = {};
+  cycle.self = cycle;
+  let hooks = 0;
+  const values = [
+    1n, Infinity, NaN, -0, new Date(), new Map(), new Set(), Symbol('sensitive-value'),
+    () => 'sensitive-value', [undefined], new Array(1), Object.assign([1], { extra: 2 }), cycle,
+    JSON.parse('{"prototype":"sensitive-value"}'),
+    { get key() { return hooks++; } },
+    { toJSON() { return hooks++; } },
+    { [Symbol('sensitive-value')]: true },
+    Object.defineProperty({}, 'hidden', { value: 'sensitive-value' }),
+  ];
+  for (const value of values) {
+    await assert.rejects(exportProfile([app], async () => ({ app: { value } })), safeError(/app.*JSON/));
+  }
+  assert.equal(hooks, 0);
+});
+
+test('export refuses to omit undefined when it changes the transformed output', async () => {
+  const app = defineConfig({
+    package: 'app', dependencies: [],
+    schema: z.object({ value: z.object({ optional: z.string().optional() }).transform(v => 'optional' in v) }),
+  });
+  await assert.rejects(exportProfile([app], async () => ({ app: { value: { optional: undefined } } })), /app.*JSON/);
 });
 
 test('invalid patches cannot silently lose fields or partially publish a dependency graph', async () => {

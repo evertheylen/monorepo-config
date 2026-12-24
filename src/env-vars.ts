@@ -1,5 +1,5 @@
 import type { output, ZodType } from "zod";
-import { ConfigError } from "./errors.js";
+import { ProfileLoadError } from "./errors.js";
 
 type Source = Record<string, string | undefined>;
 type Schemas = Record<string, ZodType>;
@@ -25,11 +25,11 @@ export function initializeEnvironment(inputs: readonly Environment[], source: Re
   const pending = [];
   for (const env of new Set(inputs)) {
     const state = declarations.get(env);
-    if (!state) throw new ConfigError('Expected an environment created by defineEnvironment()');
+    if (!state) throw new ProfileLoadError('Expected an environment created by defineEnvironment()');
 
     if ('raw' in state) {
       for (const [key, previous] of Object.entries(state.raw)) {
-        if (read(key) !== previous) throw new ConfigError(`Conflicting environment variable ${key}`);
+        if (read(key) !== previous) throw new ProfileLoadError(`Conflicting environment variable ${key}`);
       }
       continue;
     }
@@ -43,7 +43,7 @@ export function initializeEnvironment(inputs: readonly Environment[], source: Re
       try {
         parsed[key] = schema.parse(value);
       } catch {
-        throw new ConfigError(`Invalid environment variable ${key}`);
+        throw new ProfileLoadError(`Invalid environment variable ${key}`);
       }
     }
     pending.push({ env, raw, parsed });

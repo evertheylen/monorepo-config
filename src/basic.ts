@@ -1,6 +1,6 @@
 import type { ZodObject, input, output } from "zod";
 import { ConfigError, ZodConfigError } from "./errors.js";
-import { checkOverrideKeys, overridesFor } from "./overrides.js";
+import { checkOverrideKeys, overridesFor, sameEmptySection } from "./overrides.js";
 
 export { ConfigError, ZodConfigError };
 
@@ -29,6 +29,18 @@ function withDependencies(contract: AnyConfigDefinition): AnyConfigDefinition[] 
   return [contract, ...Object.values(contract.dependencies)];
 }
 
+export function collectContracts(roots: readonly AnyConfigDefinition[]) {
+  const contracts: Record<string, AnyConfigDefinition> = Object.create(null);
+  for (const contract of roots.flatMap(withDependencies)) {
+    const name = contract.package;
+    if (contracts[name] && contracts[name] !== contract) {
+      throw new ConfigError(`Package name '${name}' is used for two different config definitions`);
+    }
+    contracts[name] = contract;
+  }
+  return contracts;
+}
+
 function wrapInProxy<T extends object>(data: T, definition: { isLoaded: boolean }) {
   return new Proxy(data, {
     get(target, prop, receiver) {
@@ -46,10 +58,10 @@ type SchemaOf<Definition> = Definition extends { schema: infer Schema extends Zo
   ? Schema
   : never;
 
-type DependencyDefinitions<Definitions extends AnyConfigDefinition[]> =
+type DependencyDefinitions<Definitions extends readonly AnyConfigDefinition[]> =
   UnionToIntersection<Definitions[number]['dependencies']>;
 
-type ToSubDefinitionObject<Definitions extends AnyConfigDefinition[]> = {
+type ToSubDefinitionObject<Definitions extends readonly AnyConfigDefinition[]> = {
   [Definition in Definitions[number] as Definition['package']]: SchemaOf<Definition>;
 } & {
   // Include transitive dependencies as well as direct ones.
@@ -74,16 +86,7 @@ export function defineConfig<
 } & Extra): ResultConfigDefinition<PackageName, ConfigSchema, SubDefinitionArray> & Omit<Extra, keyof AnyConfigDefinition> {
 
   const { promise: loaded, resolve: _resolve, reject: _reject } = Promise.withResolvers<void>();
-  const dependencies: Record<string, AnyConfigDefinition> = Object.create(null);
-  for (const dependency of args.dependencies) {
-    for (const contract of withDependencies(dependency)) {
-      const name = contract.package;
-      if (dependencies[name] && dependencies[name] !== contract) {
-        throw new ConfigError(`Package name '${name}' is used for two different config definitions`);
-      }
-      dependencies[name] = contract;
-    }
-  }
+  const dependencies = collectContracts(args.dependencies);
 
   type Definition = ResultConfigDefinition<PackageName, ConfigSchema, SubDefinitionArray>;
   const definition = {
@@ -128,7 +131,11 @@ export type MergeConfigTypes<
   OptionalConfigDefs extends AnyConfigDefinition[] = [],
 > = CombinedInputs<ConfigDefs> & Partial<CombinedInputs<OptionalConfigDefs>>;
 
-function parseConfig(definition: AnyConfigDefinition, input: unknown, patch?: Record<string, unknown>) {
+export type ConfigInputsOf<Defs extends readonly AnyConfigDefinition[]> = {
+  [Name in keyof ToSubDefinitionObject<Defs>]: input<ToSubDefinitionObject<Defs>[Name]>;
+};
+
+export function parseConfig(definition: AnyConfigDefinition, input: unknown, patch?: Record<string, unknown>) {
   let parsed;
   try {
     parsed = definition.schema.safeParse(input);
@@ -138,7 +145,7 @@ function parseConfig(definition: AnyConfigDefinition, input: unknown, patch?: Re
   }
   if (!parsed.success) throw new ZodConfigError(definition.package, parsed.error);
   if (patch && Object.hasOwn(patch, definition.package)) {
-    checkOverrideKeys(patch[definition.package], definition.package, parsed.data, definition.schema);
+    checkOverrideKeys(patch[definition.package], definition.package, input, parsed.data, definition.schema);
   }
 
   return parsed.data;
@@ -155,23 +162,29 @@ export function setConfig<
 ) {
   const patch = overridesFor(inputData);
   const pending = [];
+  const sections: Record<string, unknown> = Object.create(null);
   for (const contract of withDependencies(definition)) {
     const name = contract.package;
     if (!Object.hasOwn(inputData, name)) throw new ConfigError(`Expected config for package "${name}"`);
     const input = inputData[name];
-    if (contract.isLoaded && contract.input[name] === input) continue;
-    if (contract.isLoaded && !opts?.forceOverride) {
-      throw new ConfigError(`Can't override config "${name}" as it is already set`);
+    if (contract.isLoaded) {
+      const previous = contract.input[name];
+      if (previous === input || sameEmptySection(previous, input)) {
+        sections[name] = previous;
+        continue;
+      }
+      if (!opts?.forceOverride) throw new ConfigError(`Can't override config "${name}" as it is already set`);
     }
-    pending.push({ contract, input, output: parseConfig(contract, input, patch) });
+    sections[name] = input;
+    pending.push({ contract, output: parseConfig(contract, input, patch) });
   }
 
   // Publish only after every contract has passed validation.
-  for (const { contract, input, output } of pending) {
+  for (const { contract, output } of pending) {
     if (contract.isLoaded) console.warn(`WARNING: Overriding config for "${contract.package}"!`);
     // Match typeof contract.input without exposing unrelated packages' secrets.
-    contract.input = { [contract.package]: input };
-    for (const name of Object.keys(contract.dependencies)) contract.input[name] = inputData[name];
+    contract.input = { [contract.package]: sections[contract.package] };
+    for (const name of Object.keys(contract.dependencies)) contract.input[name] = sections[name];
     Object.assign(contract.output, output);
     if (!contract.isLoaded) {
       contract.isLoaded = true;

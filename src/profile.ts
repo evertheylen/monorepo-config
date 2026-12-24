@@ -4,11 +4,12 @@ import { parseEnv } from "node:util";
 import type { output, ZodObject } from "zod";
 import { ConfigError, type ConfigDefinition, setConfig } from "./basic.js";
 import { type Environment, initializeEnvironment } from "./env-vars.js";
-import { applyOverrides } from "./overrides.js";
+import { ProfileLoadError } from "./errors.js";
+import { applyOverrides, loadOverridesOnly } from "./overrides.js";
+
+export { exportProfile } from "./profile-export.js";
 
 export type ProfileLoader = (profile: string) => Promise<object>;
-
-const ProfileName: unique symbol = Symbol('monorepo-config:ProfileName');
 
 export interface ProfileOptions {
   profileEnvVar: string;
@@ -24,20 +25,17 @@ export function loadProfile({
   async function initialize() {
     const shell = { ...process.env };
     const profile = shell[profileEnvVar];
+    const key = `${profileEnvVar}_OVERRIDES`;
+    if (profile === '@empty') return loadOverridesOnly(key, shell[key]);
     if (!profile || !/^[\w-][\w.-]*$/.test(profile)) {
-      throw new ConfigError(`Expected a profile name in ${profileEnvVar}`);
+      throw new ProfileLoadError(`Expected a profile name in ${profileEnvVar}`);
     }
 
     const file = envFileDirectory === undefined
       ? {}
       : await readProfileEnv(join(envFileDirectory, `${profile}.env`), profileEnvVar);
     initializeEnvironment(env, { ...file, ...shell });
-
-    const base = await importProfile(profile);
-    const key = `${profileEnvVar}_OVERRIDES`;
-    const data = applyOverrides(base, key, shell[key]);
-    if (!Object.hasOwn(data, ProfileName)) Object.defineProperty(data, ProfileName, { value: profile });
-    return data;
+    return applyOverrides(await importProfile(profile), key, shell[key]);
   }
 
   let pending: Promise<object> | undefined;
@@ -50,7 +48,7 @@ async function readProfileEnv(path: string, selector: string): Promise<NodeJS.Pr
     source = await readFile(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw new ConfigError(`Cannot read env file for ${selector}`);
+    throw new ProfileLoadError(`Cannot read env file for ${selector}`);
   }
   return parseProfileEnv(source, selector);
 }
@@ -64,7 +62,7 @@ function parseProfileEnv(source: string, selector: string) {
     const line = lines[i].trimStart();
     if (!line || line.startsWith('#')) continue;
     const match = /^(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line);
-    if (!match) throw new ConfigError(`Invalid env file for ${selector} at line ${i + 1}`);
+    if (!match) throw new ProfileLoadError(`Invalid env file for ${selector} at line ${i + 1}`);
     const key = match[1];
     let value = match[2];
     const quote = value[0];
@@ -72,7 +70,10 @@ function parseProfileEnv(source: string, selector: string) {
       while (!value.includes(quote, 1) && i + 1 < lines.length) value += '\n' + lines[++i];
       const end = value.indexOf(quote, 1);
       if (end < 0 || !/^\s*(?:#.*)?$/.test(value.slice(end + 1))) {
-        throw new ConfigError(`Invalid environment variable ${key} in env file for ${selector}`);
+        throw new ProfileLoadError(
+          `Invalid environment variable ${key} in env file for ${selector}`,
+          `Invalid env file for ${selector}`,
+        );
       }
     }
     env[key] = parseEnv(`${key}=${value}`)[key];
@@ -106,19 +107,13 @@ export async function loadConfigProfile<
   config: ConfigDefinition<PackageName, ConfigSchema, SubSchemas> & { loader?: () => Promise<object> },
   loader?: () => Promise<object>,
 ): Promise<output<ConfigSchema>> {
-  loader = loader ?? config.loader;
+  loader ??= config.loader;
   if (loader === undefined) {
     throw new ConfigError(`Either give loader as an argument or set loader in the config metadata`);
   }
-  
+
   const data = await loader();
   setConfig(config, data as any);
-
-  if (!config.isLoaded) {
-    const profileName = (data as any)[ProfileName];
-    console.warn(`WARNING: Imported config (profile ${profileName}) for ${config.package} but config was still not marked as set`);
-  }
-
   return config.output;
 }
 

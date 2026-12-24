@@ -89,6 +89,22 @@ export FOOBAR_CONFIG_OVERRIDES='{"some-dependency":{"port":8081}}'
 You can split up the above as you wish. Each package can have its own loader. The idea is to use the same environment variable for all packages in your monorepo (this mirrors `DJANGO_SETTINGS_MODULE`). For a profile covering several independent configs, use `MergeConfigTypes<[typeof configDef, typeof otherConfigDef]>` from `monorepo-config`.
 
 
+### Exporting a profile for another process
+
+```ts
+import { exportProfile } from "monorepo-config";
+
+const exported = await exportProfile([apiConfigDef, workerConfigDef], loader);
+const overrides = JSON.stringify(exported);
+```
+
+`exportProfile()` uses the supplied loader, including its overrides. It validates the requested contracts and their transitive dependencies without setting any package configuration. The result contains their **schema inputs**, so defaults and transformations run normally when the receiving process loads them.
+
+In the receiving process, set `FOOBAR_CONFIG=@empty` and `FOOBAR_CONFIG_OVERRIDES` to the serialized object. Keep using `loadConfigProfile(configDef, loader)` as usual. The `@empty` profile requires a JSON object in `_OVERRIDES` and skips the environment file, environment declarations, and profile import. You can also supply that object directly without exporting a profile first. Without a base profile to check package names against, `@empty` ignores unused package sections. Unknown fields in loaded sections still fail validation.
+
+Exported inputs must be safe to send as JSON and pass the same field checks as overrides. Optional `undefined` properties may be omitted. Use deterministic schemas that operate on JSON data and do not depend on the original process's environment. The export can contain secrets: pass it securely and don't log it.
+
+
 ## Which to use?
 
 You can mix both in your monorepo! Packages representing reusable libraries probably want to stick with the basic usage and let other packages define their config. Packages that represent apps probably want to define their own config using profiles.
