@@ -1,4 +1,4 @@
-import { defineEnvironment, setConfig, type MergeConfigTypes } from "../dist/index.js";
+import { defineEnvironment, loadConfigProfile, setConfig, type ConfigInput, type MergeConfigTypes } from "../dist/index.js";
 import { z } from "zod";
 import type { complex } from "./complex/config-def.ts";
 import { some_util as configDef } from "./some_util/config-def.ts";
@@ -19,7 +19,7 @@ const incompleteProfile = {
 };
 
 // @ts-expect-error Missing the transitive dependency 'some_util'.
-incompleteProfile satisfies typeof complex.input;
+incompleteProfile satisfies ConfigInput<typeof complex>;
 // @ts-expect-error Making a dependency optional elsewhere cannot weaken a required contract.
 incompleteProfile satisfies MergeConfigTypes<[typeof complex], [typeof configDef]>;
 incompleteProfile satisfies MergeConfigTypes<[], [typeof complex]>;
@@ -39,16 +39,20 @@ const profile = {
   complex: { bla: env.NAME },
   another_util: { foo2: undefined },
   some_util: { foo: env.NAME },
-} satisfies typeof complex.input;
+} satisfies ConfigInput<typeof complex>;
 profile satisfies MergeConfigTypes<[typeof complex]>;
 profile satisfies MergeConfigTypes<[], [typeof complex]>;
 configDef.output.foo satisfies string;
 
 // @ts-expect-error Undefined fields are allowed, missing fields are not.
-({ some_util: {} } satisfies typeof configDef.input);
+({ some_util: {} } satisfies ConfigInput<typeof configDef>);
 // @ts-expect-error A required package must still have a section.
 ({ some_util: undefined } satisfies MergeConfigTypes<[typeof configDef]>);
 // @ts-expect-error Supplied values must still match the schema's input type.
-({ some_util: { foo: env.KEY } } satisfies typeof configDef.input);
+({ some_util: { foo: env.KEY } } satisfies ConfigInput<typeof configDef>);
 // @ts-expect-error Manual configuration still requires a string.
 setConfig(configDef, { some_util: { foo: undefined } });
+// @ts-expect-error Loaders must be supplied explicitly.
+loadConfigProfile(configDef);
+// @ts-expect-error Configuration cannot be overwritten.
+setConfig(configDef, { some_util: { foo: 'new' } }, { forceOverride: true });

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import { inspect } from 'node:util';
 import { z } from 'zod';
-import { defineConfig, exportProfile, getConfig, type MergeConfigTypes } from 'monorepo-config';
+import { defineConfig, exportProfile, getConfig, setConfig, type ConfigInput, type MergeConfigTypes } from 'monorepo-config';
 import { defineEnvironment } from 'monorepo-config/env-vars.js';
 import { loadConfigProfile, loadProfile } from 'monorepo-config/profile.js';
 import { secrets } from './profiles/env-vars.ts';
@@ -111,7 +111,7 @@ test('overrides and contract defaults can supply missing profile values', async 
   const loader = loadProfile({
     ...options,
     env: [env],
-    importProfile: async () => ({ app: { key: env.KEY, port: env.PORT } } satisfies typeof app.input),
+    importProfile: async () => ({ app: { key: env.KEY, port: env.PORT } } satisfies ConfigInput<typeof app>),
   });
   assert.deepEqual(await loadConfigProfile(app, loader), { key: 'overridden', port: 8080 });
 });
@@ -163,11 +163,17 @@ test('an invalid shell value cannot fall back to a valid .env value', async () =
   await assert.rejects(loader(), /PASSWORD/);
 });
 
-test('reject missing or unsafe selectors, malformed .env files, and non-ENOENT read errors', async () => {
-  writeFileSync(join(dir, 'bad.env'), 'sensitive-value');
-  writeFileSync(join(dir, 'unclosed.env'), 'SECRET="sensitive-value');
+test('uses native .env parsing, including skipping malformed assignments', async () => {
+  writeFileSync(join(dir, 'native.env'), 'not-an-assignment\nKEY=ok');
+  process.env.TEST_CONFIG = 'native';
+  const env = defineEnvironment({ KEY: z.string() });
+  const loader = loadProfile({ ...withEnvFile, env: [env], importProfile: async () => ({ key: env.KEY }) });
+  assert.deepEqual(await loader(), { key: 'ok' });
+});
+
+test('reject missing or unsafe selectors and non-ENOENT read errors', async () => {
   mkdirSync(join(dir, 'directory.env'));
-  for (const name of [undefined, '', '../sensitive-value', 'bad', 'unclosed', 'directory']) {
+  for (const name of [undefined, '', '../sensitive-value', 'directory']) {
     if (name === undefined) delete process.env.TEST_CONFIG;
     else process.env.TEST_CONFIG = name;
     const loader = loadProfile({ ...withEnvFile, importProfile: async () => assert.fail('unexpected import') });
@@ -209,19 +215,19 @@ test('@empty reuses equivalent loaded sections without retaining a global profil
   const { app, logger } = contracts();
   process.env.TEST_CONFIG = '@empty';
   process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(base);
-  await loadConfigProfile(logger, emptyLoader());
+  const logs = await loadConfigProfile(logger, emptyLoader());
 
   process.env.TEST_CONFIG_OVERRIDES = '{"unrelated":{}}';
   await emptyLoader()();
   process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(base);
   await loadConfigProfile(app, emptyLoader());
-  assert.strictEqual(app.input['@org/logger'], logger.input['@org/logger']);
+  assert.strictEqual(await getConfig(logger), logs);
 
   process.env.TEST_CONFIG_OVERRIDES = '{"@org/logger":{"level":"info"}}';
-  await assert.rejects(loadConfigProfile(logger, emptyLoader()), /already set/);
+  await assert.rejects(loadConfigProfile(logger, emptyLoader()), /Conflicting configuration.*@org\/logger/);
 });
 
-test('@empty still validates override keys and requires every dependency', async () => {
+test('@empty respects strict schemas and requires every dependency', async () => {
   const { app, logger } = contracts();
   process.env.TEST_CONFIG = '@empty';
   for (const [raw, path] of [
@@ -238,13 +244,13 @@ test('@empty still validates override keys and requires every dependency', async
 function contracts() {
   const logger = defineConfig({
     package: '@org/logger', dependencies: [],
-    schema: z.object({ level: z.string(), pretty: z.boolean().optional() }),
+    schema: z.strictObject({ level: z.string(), pretty: z.boolean().optional() }),
   });
   const app = defineConfig({
     package: 'app', dependencies: [logger],
     schema: z.object({
-      server: z.object({ host: z.string(), port: z.number(), tls: z.boolean().optional() }).optional(),
-      targets: z.array(z.object({ id: z.number() })),
+      server: z.strictObject({ host: z.string(), port: z.number(), tls: z.boolean().optional() }).optional(),
+      targets: z.array(z.strictObject({ id: z.number() })),
       title: z.string().nullable(),
     }),
   });
@@ -269,11 +275,30 @@ test('package-local loaders reuse shared sections and validate after an immutabl
   ]);
   assert.strictEqual(a, b);
   assert.strictEqual(logs, await getConfig(logger));
-  assert.strictEqual(app.input['@org/logger'], logger.input['@org/logger']);
-  assert.equal('app' in logger.input, false);
   assert.deepEqual(logs, { level: 'debug', pretty: false });
   assert.deepEqual(a, { server: { host: 'local', port: 8080, tls: true }, targets: [{ id: 3 }], title: null });
   assert.equal(base.app.server.port, 80);
+});
+
+test('equal inputs reuse the proxy across loaders; a conflicting dependency prevents publication', async () => {
+  let parses = 0;
+  const shared = defineConfig({
+    package: 'shared', dependencies: [],
+    schema: z.object({ roles: z.array(z.string()).transform(roles => { parses++; return new Set(roles); }) }),
+  });
+  const app = defineConfig({ package: 'app', dependencies: [shared], schema: z.object({}) });
+  const ref = shared.output;
+  const pending = getConfig(shared);
+  assert.throws(() => ref.roles, /not set yet/);
+  setConfig(shared, { shared: { roles: ['read'] } });
+  assert.strictEqual(await pending, ref);
+  assert.deepEqual(ref.roles, new Set(['read']));
+  await assert.rejects(loadConfigProfile(app, async () => ({ app: {}, shared: { roles: ['sensitive-value'] } })),
+    safeError(/Conflicting configuration.*shared/));
+  assert.equal(app.isLoaded, false);
+  await loadConfigProfile(app, async () => ({ app: {}, shared: { roles: ['read'] } }));
+  assert.strictEqual(await getConfig(shared), ref);
+  assert.equal(parses, 1);
 });
 
 test('shared declarations validate once and reject inconsistent inputs from another loader', async () => {
@@ -285,7 +310,7 @@ test('shared declarations validate once and reject inconsistent inputs from anot
   const load = () => loadProfile({ ...options, env: [env], importProfile: async () => base })();
   process.env.KEY = 'first';
   const [a, b] = await Promise.all([load(), load()]);
-  assert.strictEqual(a, b);
+  assert.deepEqual(a, b);
   assert.equal(parses, 1);
   process.env.EXTRA = 'sensitive-value';
   await assert.rejects(load(), safeError(/EXTRA/));
@@ -295,7 +320,7 @@ test('shared declarations validate once and reject inconsistent inputs from anot
   assert.equal(env.KEY, 5);
 });
 
-test('validate override keys against inputs even when the schema transforms the object', async () => {
+test('applies overrides before object transformations', async () => {
   const app = defineConfig({
     package: 'app', dependencies: [],
     schema: z.object({ server: z.object({ port: z.number() }).transform(server => server.port) }),
@@ -305,11 +330,12 @@ test('validate override keys against inputs even when the schema transforms the 
   assert.equal((await loadConfigProfile(app, loader)).server, 8083);
 });
 
-test('uses the selected union input rather than its transformed output to check overrides', async () => {
+test('Zod strips unknown fields in the winning union branch without rerunning transforms', async () => {
+  let transforms = 0;
   const app = defineConfig({
     package: 'app', dependencies: [],
     schema: z.object({ endpoint: z.union([
-      z.object({ host: z.string(), port: z.number() }).transform(({ port }) => port),
+      z.object({ host: z.string(), port: z.number() }).transform(({ port }) => { transforms++; return port; }),
       z.object({ host: z.string(), port: z.number(), mode: z.literal('auto') }),
     ]) }),
   });
@@ -320,12 +346,10 @@ test('uses the selected union input rather than its transformed output to check 
   const exported = await exportProfile([app], load());
   assert.deepEqual(exported, { app: { endpoint: { host: 'local', port: 8080 } } });
 
+  assert.equal(transforms, 1);
   process.env.TEST_CONFIG_OVERRIDES = '{"app":{"endpoint":{"mode":"auto"}}}';
-  // The first branch still wins, even though a later branch declares 'mode'.
-  await assert.rejects(loadConfigProfile(app, load()), /Unknown override at app\.endpoint\.mode/);
-  process.env.TEST_CONFIG = '@empty';
-  process.env.TEST_CONFIG_OVERRIDES = JSON.stringify(exported);
-  assert.deepEqual(await loadConfigProfile(app, load()), { endpoint: 8080 });
+  assert.deepEqual(await loadConfigProfile(app, load()), { endpoint: 80 });
+  assert.equal(transforms, 2);
 });
 
 test('honors union discriminators without rerunning the selected transform', async () => {
@@ -384,7 +408,7 @@ test('exports typed schema inputs and dependencies that load in a fresh process'
   });
   for (const definition of [api, worker, client, transferLogger]) {
     assert.equal(definition.isLoaded, false);
-    assert.deepEqual(definition.input, {});
+    assert.equal('input' in definition, false);
   }
 
   const direct = await Promise.all([
@@ -443,6 +467,14 @@ test('export redacts input values embedded in custom validation paths', async ()
     safeError(/^Invalid configuration at app$/));
 });
 
+test('ordinary profiles accept rich inputs that cannot be exported', async () => {
+  const app = defineConfig({ package: 'app', dependencies: [], schema: z.object({ expires: z.date() }) });
+  const expires = new Date('2027-01-01');
+  const loader = async () => ({ app: { expires } } satisfies ConfigInput<typeof app>);
+  await assert.rejects(exportProfile([app], loader), /app.*JSON/);
+  assert.deepEqual((await loadConfigProfile(app, loader)).expires, expires);
+});
+
 test('export rejects lossy JSON inputs without exposing their values', async () => {
   const app = defineConfig({ package: 'app', dependencies: [], schema: z.object({ value: z.unknown() }) });
   const cycle: Record<string, unknown> = {};
@@ -463,15 +495,17 @@ test('export rejects lossy JSON inputs without exposing their values', async () 
   assert.equal(hooks, 0);
 });
 
-test('export refuses to omit undefined when it changes the transformed output', async () => {
+test('export validates JSON inputs after omitting undefined properties', async () => {
   const app = defineConfig({
     package: 'app', dependencies: [],
     schema: z.object({ value: z.object({ optional: z.string().optional() }).transform(v => 'optional' in v) }),
   });
-  await assert.rejects(exportProfile([app], async () => ({ app: { value: { optional: undefined } } })), /app.*JSON/);
+  const exported = await exportProfile([app], async () => ({ app: { value: { optional: undefined } } }));
+  assert.deepEqual(exported, { app: { value: {} } });
+  assert.deepEqual(await loadConfigProfile(app, async () => exported), { value: false });
 });
 
-test('invalid patches cannot silently lose fields or partially publish a dependency graph', async () => {
+test('invalid patches and strict schema errors cannot partially publish a dependency graph', async () => {
   const { app, logger } = contracts();
   const cases: [string, RegExp][] = [
     ['', /TEST_CONFIG_OVERRIDES/], ['null', /TEST_CONFIG_OVERRIDES/], ['[]', /TEST_CONFIG_OVERRIDES/],

@@ -2,6 +2,8 @@
 
 JavaScript package to help with managing configs, primarily for monorepos. Requires Node.js 22.21+ and Zod 4 for validation.
 
+We aim to keep the full runtime under **3 KB** bundled, minified and gzipped, excluding Zod. Run `pnpm size` to check.
+
 ## Basic usage
 
 Always split your config in two parts: one which defines the format/types, and another that actually gets the config data.
@@ -70,24 +72,29 @@ Profiles are just TypeScript files like this:
 
 ```ts
 // production.ts
+import type { ConfigInput } from "monorepo-config";
 import type { configDef } from "./config-def.ts";
 import { secrets } from "./env-vars.ts";
 
 export default {
   'your-package': { foobar: 'quuz' },
   'some-dependency': { apiKey: secrets.API_KEY, port: 8080 },
-} satisfies typeof configDef.input;
+} satisfies ConfigInput<typeof configDef>;
 ```
 
-Set `API_KEY` in the shell or in an untracked `production.env` beside `production.ts`. Shell values take precedence. To change the port without editing the profile:
+Set `API_KEY` in the shell or in an untracked `production.env` beside `production.ts`. Node's `util.parseEnv()` handles file syntax, so malformed assignments may be skipped. Shell values take precedence. To change the port without editing the profile:
 
 ```sh
 export FOOBAR_CONFIG=production
 export FOOBAR_CONFIG_OVERRIDES='{"some-dependency":{"port":8081}}'
 ```
 
+Overrides merge nested objects and replace arrays. Unknown package names are rejected. Zod decides what happens to unknown fields **after merging**: `z.object()` strips them, `z.strictObject()` rejects them and `z.looseObject()` preserves them. Use strict objects at each level where you want to catch typos.
+
 You can split up the above as you wish. Each package can have its own loader. The idea is to use the same environment variable for all packages in your monorepo (this mirrors `DJANGO_SETTINGS_MODULE`). For a profile covering several independent configs, use `MergeConfigTypes<[typeof configDef, typeof otherConfigDef]>` from `monorepo-config`.
 
+
+**Each config definition is initialized once.** Independent loaders can share a dependency. Its inputs must agree according to Node's `isDeepStrictEqual()`, before Zod defaults or transformations. Equal inputs reuse the existing output without parsing again. A conflict names the package and prevents publication of any new configuration in that call. Treat inputs as immutable after submission; the library retains each package's input by reference.
 
 ### Exporting a profile for another process
 
@@ -100,9 +107,17 @@ const overrides = JSON.stringify(exported);
 
 `exportProfile()` uses the supplied loader, including its overrides. It validates the requested contracts and their transitive dependencies without setting any package configuration. The result contains their **schema inputs**, so defaults and transformations run normally when the receiving process loads them.
 
-In the receiving process, set `FOOBAR_CONFIG=@empty` and `FOOBAR_CONFIG_OVERRIDES` to the serialized object. Keep using `loadConfigProfile(configDef, loader)` as usual. The `@empty` profile requires a JSON object in `_OVERRIDES` and skips the environment file, environment declarations, and profile import. You can also supply that object directly without exporting a profile first. Without a base profile to check package names against, `@empty` ignores unused package sections. Unknown fields in loaded sections still fail validation.
+In the receiving process, set `FOOBAR_CONFIG=@empty` and `FOOBAR_CONFIG_OVERRIDES` to the serialized object. Keep using `loadConfigProfile(configDef, loader)` as usual. The `@empty` profile requires a JSON object in `_OVERRIDES` and skips the environment file, environment declarations, and profile import. You can also supply that object directly without exporting a profile first. Without a base profile to check package names against, `@empty` ignores unused package sections. Loaded sections follow the same Zod rules as ordinary profiles.
 
-Exported inputs must be safe to send as JSON and pass the same field checks as overrides. Optional `undefined` properties may be omitted. Use deterministic schemas that operate on JSON data and do not depend on the original process's environment. The export can contain secrets: pass it securely and don't log it.
+Only the selected **inputs** must be JSON-compatible. Ordinary profiles and runtime outputs can use richer types. For example, `z.array(z.string()).transform(items => new Set(items))` transfers an array and produces a `Set` in each process. No codec is needed.
+
+Export omits `undefined` object properties before validation. It rejects `undefined` array elements and non-JSON inputs such as `Date`, `Map` or `BigInt`. Use deterministic transforms without side effects: validation runs them during export as well as loading. If a transform distinguishes missing from explicitly `undefined`, its result may differ across processes. The export includes raw inputs, even fields Zod strips. It can contain secrets: pass it securely and don't log it.
+
+### Migrating from 0.5
+
+- Replace `typeof configDef.input` with `ConfigInput<typeof configDef>` imported from `monorepo-config`. There is no runtime `.input` map.
+- Pass the loader explicitly: `loadConfigProfile(configDef, loader)`. Remove `forceOverride` from `setConfig()` calls; conflicting inputs now fail.
+- Use `z.strictObject()` where override typos should fail. Check `.env` files for malformed assignments before switching to native parsing.
 
 
 ## Which to use?
